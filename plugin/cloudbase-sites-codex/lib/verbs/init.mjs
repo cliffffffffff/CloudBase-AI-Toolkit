@@ -10,7 +10,7 @@
  *   6. Optionally `cloudbase-sites preview` if --start passed.
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   createWriteStream,
   existsSync,
@@ -21,14 +21,12 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import https from "node:https";
 import { emitOk, withCode } from "../emit.mjs";
 import { ensureGitignoreEntry } from "../git-utils.mjs";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
+import { spawnSitesCli } from "../cli-process.mjs";
 
 const ERR = {
   GENERIC: 1,
@@ -223,26 +221,18 @@ function runInstall(cwd) {
 }
 
 async function runPreviewSubprocess(args = {}) {
-  // Re-invoke own binary to call the preview verb. We use the binary path
-  // via PATH (since the plugin host adds bin/ to PATH); fall back to absolute.
-  const sitesBin = which("cloudbase-sites") || join(__dirname, "..", "..", "bin", "cloudbase-sites");
+  const previewArgs = ["preview"];
+  if (args.host) previewArgs.push("--host", String(args.host));
   return new Promise((resolve) => {
-    const previewArgs = ["preview"];
-    if (args.host) previewArgs.push("--host", String(args.host));
-    const c = spawn(sitesBin, previewArgs, { stdio: ["ignore", "pipe", "inherit"] });
+    const child = spawnSitesCli(previewArgs, { stdio: ["ignore", "pipe", "inherit"] });
     let buf = "";
-    c.stdout.on("data", (b) => { buf += b.toString(); });
-    c.on("exit", () => {
+    child.stdout.on("data", (b) => { buf += b.toString(); });
+    child.once("error", () => resolve(null));
+    child.once("close", () => {
       try {
         const line = buf.split("\n").find((l) => l.trim().startsWith("{"));
         resolve(line ? JSON.parse(line) : null);
       } catch { resolve(null); }
     });
   });
-}
-
-function which(bin) {
-  const r = spawnSync(process.platform === "win32" ? "where" : "which", [bin], { stdio: ["ignore", "pipe", "ignore"] });
-  if (r.status !== 0) return null;
-  return r.stdout.toString().split("\n")[0].trim() || null;
 }

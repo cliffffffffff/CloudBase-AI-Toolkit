@@ -11,17 +11,19 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const PLUGIN_DIR = path.join(ROOT_DIR, 'plugin', 'cloudbase-sites');
 const BIN = path.join(PLUGIN_DIR, 'bin', 'cloudbase-sites');
-const SESSION_HOOK = path.join(PLUGIN_DIR, 'hooks', 'on-session-start.sh');
+const SESSION_COMMAND = [path.join(PLUGIN_DIR, 'hooks', 'run-bash-hook.mjs'), 'on-session-start.sh'];
+const SESSION_BIN = process.platform === 'win32'
+  ? BIN.replaceAll('\\', '/').replace(/^([a-z]):\//i, (_, drive) => `/${drive.toLowerCase()}/`)
+  : BIN;
 const USER_PROMPT_HOOK = path.join(PLUGIN_DIR, 'hooks', 'on-user-prompt-submit.mjs');
 
 const tempDirs = [];
 
-afterEach(() => {
+afterEach(async () => {
   for (const dir of tempDirs.splice(0)) {
     // Session hooks spawn nohup'd background processes (preview / install)
-    // that keep writing into the temp dir after spawnSync returns; retry to
-    // survive the ENOTEMPTY race on slow CI runners.
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // that can still hold the cwd after spawnSync returns.
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -91,7 +93,7 @@ describe('CloudBase Sites Codex plugin packaging', () => {
     expect(hooks.UserPromptSubmit[0].hooks[0].command)
       .toBe('node "' + root + '/hooks/on-user-prompt-submit.mjs"');
     expect(hooks.PostToolUse[0].hooks[0].command)
-      .toBe('node "' + root + '/hooks/run-bash-hook.mjs" on-file-change.sh');
+      .toBe('node "' + root + '/hooks/on-file-change.mjs"');
   });
 
   test('resolves Git Bash on Windows even when the WSL launcher is first on PATH', async () => {
@@ -170,7 +172,7 @@ describe('CloudBase Sites SessionStart hook guidance', () => {
   test('stays passive in empty directories by default', () => {
     const cwd = makeTempDir();
 
-    const result = spawnSync('bash', [SESSION_HOOK], {
+    const result = spawnSync(process.execPath, SESSION_COMMAND, {
       cwd,
       encoding: 'utf8',
       timeout: 5000,
@@ -182,7 +184,7 @@ describe('CloudBase Sites SessionStart hook guidance', () => {
     const payload = JSON.parse(result.stdout);
     const context = payload.hookSpecificOutput.additionalContext;
     expect(context).toContain('hook result:** passive');
-    expect(context).toContain(`${BIN} init --start`);
+    expect(context).toContain(`${SESSION_BIN} init --start`);
     expect(context).toContain('CLOUDBASE_SITES_AUTO_INIT=1');
     expect(fs.existsSync(path.join(cwd, 'package.json'))).toBe(false);
     expect(fs.existsSync(path.join(cwd, 'src'))).toBe(false);
@@ -196,13 +198,11 @@ describe('CloudBase Sites SessionStart hook guidance', () => {
         vite: '1.0.0',
       },
     }, null, 2));
-    fs.mkdirSync(path.join(cwd, 'node_modules'), { recursive: true });
-
-    const result = spawnSync('bash', [SESSION_HOOK], {
+    const result = spawnSync(process.execPath, SESSION_COMMAND, {
       cwd,
       encoding: 'utf8',
       timeout: 5000,
-      env: { ...process.env },
+      env: { ...process.env, CLOUDBASE_SITES_AUTO_INSTALL: '' },
       input: '',
     });
 
@@ -210,15 +210,15 @@ describe('CloudBase Sites SessionStart hook guidance', () => {
     const payload = JSON.parse(result.stdout);
     const context = payload.hookSpecificOutput.additionalContext;
     expect(context).toContain('CLI availability fallback');
-    expect(context).toContain(BIN);
-    expect(context).toContain(`${BIN} preview --status`);
+    expect(context).toContain(SESSION_BIN);
+    expect(context).toContain(`${SESSION_BIN} preview --status`);
   });
 
   test('explains non-Vite skip and gives next action for later template downloads', () => {
     const cwd = makeTempDir();
     fs.writeFileSync(path.join(cwd, 'notes.txt'), 'not a Vite project yet');
 
-    const result = spawnSync('bash', [SESSION_HOOK], {
+    const result = spawnSync(process.execPath, SESSION_COMMAND, {
       cwd,
       encoding: 'utf8',
       timeout: 5000,
@@ -230,8 +230,8 @@ describe('CloudBase Sites SessionStart hook guidance', () => {
     const context = payload.hookSpecificOutput.additionalContext;
     expect(context).toContain('hook result:** skipped');
     expect(context).toContain('SessionStart runs only once');
-    expect(context).toContain(`${BIN} preview --status`);
-    expect(context).toContain(`${BIN} preview`);
+    expect(context).toContain(`${SESSION_BIN} preview --status`);
+    expect(context).toContain(`${SESSION_BIN} preview`);
   });
 });
 
@@ -258,7 +258,7 @@ describe('CloudBase Sites UserPromptSubmit intent hook', () => {
     const payload = JSON.parse(result.stdout);
     const context = payload.hookSpecificOutput.additionalContext;
     expect(context).toContain('detected intent:** create a Sites web app');
-    expect(context).toContain(`${BIN} init --start`);
+    expect(context).toContain(`node "${BIN}" init --start`);
     expect(fs.existsSync(path.join(cwd, 'package.json'))).toBe(false);
     expect(fs.existsSync(path.join(cwd, 'src'))).toBe(false);
   });
@@ -269,7 +269,7 @@ describe('CloudBase Sites UserPromptSubmit intent hook', () => {
 
     expect(result.status).toBe(0);
     const payload = JSON.parse(result.stdout);
-    expect(payload.hookSpecificOutput.additionalContext).toContain(`${BIN} init --start`);
+    expect(payload.hookSpecificOutput.additionalContext).toContain(`node "${BIN}" init --start`);
   });
 
   test('does not touch the project for analysis or review prompts', () => {
@@ -309,7 +309,7 @@ describe('CloudBase Sites UserPromptSubmit intent hook', () => {
     const payload = JSON.parse(result.stdout);
     const context = payload.hookSpecificOutput.additionalContext;
     expect(context).toContain('cwd state:** Vite React/Vue project');
-    expect(context).toContain(`${BIN} preview`);
+    expect(context).toContain(`node "${BIN}" preview`);
   });
 });
 
@@ -743,7 +743,7 @@ describe('CloudBase Sites dependency install policy', () => {
   }
 
   function runHook(cwd, env) {
-    return spawnSync('bash', [SESSION_HOOK], {
+    return spawnSync(process.execPath, SESSION_COMMAND, {
       cwd,
       encoding: 'utf8',
       timeout: 20000,
@@ -760,7 +760,7 @@ describe('CloudBase Sites dependency install policy', () => {
     writeViteProjectWithoutDeps(cwd);
 
     const result = runHook(cwd, {
-      PATH: `${stubBin}:${process.env.PATH}`,
+      PATH: [stubBin, process.env.PATH].join(path.delimiter),
       CLOUDBASE_SITES_AUTO_INSTALL: '',
     });
     expect(result.status).toBe(0);
@@ -780,7 +780,7 @@ describe('CloudBase Sites dependency install policy', () => {
     writeViteProjectWithoutDeps(cwd);
 
     const result = runHook(cwd, {
-      PATH: `${stubBin}:${process.env.PATH}`,
+      PATH: [stubBin, process.env.PATH].join(path.delimiter),
       CLOUDBASE_SITES_AUTO_INSTALL: '1',
     });
     expect(result.status).toBe(0);

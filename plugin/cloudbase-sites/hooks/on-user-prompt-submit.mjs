@@ -1,13 +1,10 @@
 #!/usr/bin/env node
 
-import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { SITES_BIN, startDetachedSitesCli } from "../lib/cli-process.mjs";
 
-const HOOK_DIR = dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = dirname(HOOK_DIR);
-const SITES_BIN = join(PLUGIN_ROOT, "bin", "cloudbase-sites");
+const CLI_COMMAND = `node "${SITES_BIN}"`;
 const HOME_DIR = process.env.HOME || "";
 
 function readPayload() {
@@ -92,9 +89,9 @@ const NEGATIVE_PATTERNS = [
   /\b(readme|docs|documentation)\b/,
 ];
 
-main();
+await main();
 
-function main() {
+async function main() {
   const payload = readPayload();
   const cwd = payload.cwd || payload.project_dir || payload.projectDir || process.cwd();
   const prompt = String(
@@ -107,44 +104,40 @@ function main() {
   );
 
   if (!prompt.trim() || isBlacklisted(cwd)) {
-    process.exit(0);
+    return;
   }
 
   const state = inspectCwd(cwd);
   const intent = classifyIntent(prompt);
 
   if (intent.kind === "none") {
-    process.exit(0);
+    return;
   }
 
   if (intent.kind === "create" && state.kind === "empty") {
-    const command = `${SITES_BIN} init --start`;
     log(cwd, `prompt intent=create confidence=${intent.confidence} cwdState=empty action=init`);
-    if (process.env.CLOUDBASE_SITES_INTENT_DRY_RUN !== "1") {
-      runDetached(cwd, ["init", "--start"]);
-    }
+    const launch = await describeLaunch(cwd, ["init", "--start"]);
+    const nextStep = launch.nextStep ?? `wait a few seconds, then run \`${CLI_COMMAND} preview --status\` to get the preview URL. If the user asks to see it, offer to open the URL in the host Browser / in-app browser.`;
     emitContext(`### CloudBase Sites intent hook
 
 - **detected intent:** create a Sites web app from this prompt
 - **cwd state:** empty enough
-- **action:** ${process.env.CLOUDBASE_SITES_INTENT_DRY_RUN === "1" ? "dry-run, would run" : "started in background"} \`${command}\`
-- **next step:** wait a few seconds, then run \`${SITES_BIN} preview --status\` to get the preview URL. If the user asks to see it, offer to open the URL in the host Browser / in-app browser.`);
-    process.exit(0);
+- **action:** ${launch.action}
+- **next step:** ${nextStep}`);
+    return;
   }
 
   if ((intent.kind === "create" || intent.kind === "preview") && state.kind === "vite") {
-    const command = `${SITES_BIN} preview`;
     log(cwd, `prompt intent=${intent.kind} confidence=${intent.confidence} cwdState=vite action=preview`);
-    if (process.env.CLOUDBASE_SITES_INTENT_DRY_RUN !== "1") {
-      runDetached(cwd, ["preview"]);
-    }
+    const launch = await describeLaunch(cwd, ["preview"]);
+    const nextStep = launch.nextStep ?? `run \`${CLI_COMMAND} preview --status\` before quoting a URL, then offer to open it in the host Browser / in-app browser.`;
     emitContext(`### CloudBase Sites intent hook
 
 - **detected intent:** ${intent.kind === "preview" ? "preview/run this Vite app" : "work on an existing Vite Sites app"}
 - **cwd state:** Vite React/Vue project
-- **action:** ${process.env.CLOUDBASE_SITES_INTENT_DRY_RUN === "1" ? "dry-run, would run" : "started in background"} \`${command}\`
-- **next step:** run \`${SITES_BIN} preview --status\` before quoting a URL, then offer to open it in the host Browser / in-app browser.`);
-    process.exit(0);
+- **action:** ${launch.action}
+- **next step:** ${nextStep}`);
+    return;
   }
 
   if (intent.kind === "create" && state.kind === "foreign") {
@@ -225,15 +218,23 @@ function isBlacklisted(cwd) {
   ].includes(cwd) || cwd.startsWith(`${HOME_DIR}/.`);
 }
 
-function runDetached(cwd, args) {
-  mkdirSync(join(cwd, ".cloudbase-sites", "logs"), { recursive: true });
-  const child = spawn(SITES_BIN, args, {
-    cwd,
-    detached: true,
-    stdio: "ignore",
-    env: process.env,
-  });
-  child.unref();
+async function describeLaunch(cwd, args) {
+  const command = `\`${CLI_COMMAND} ${args.join(" ")}\``;
+  if (process.env.CLOUDBASE_SITES_INTENT_DRY_RUN === "1") {
+    return { action: `dry-run, would run ${command}` };
+  }
+
+  try {
+    mkdirSync(join(cwd, ".cloudbase-sites", "logs"), { recursive: true });
+    await startDetachedSitesCli(args, { cwd });
+    return { action: `started in background ${command}` };
+  } catch (error) {
+    log(cwd, `failed to start ${args[0]}: ${error.message}`);
+    return {
+      action: `failed to start ${command} (${error.code || error.message})`,
+      nextStep: "Check the reported error before retrying.",
+    };
+  }
 }
 
 function emitContext(additionalContext) {
